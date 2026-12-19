@@ -1,0 +1,788 @@
+name: Build Kokoro TTS test APK
+
+on:
+  push:
+  workflow_dispatch:
+    inputs:
+      sherpa_version:
+        description: sherpa-onnx version (without the v)
+        default: "1.13.8"
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    env:
+      GH_TOKEN: ${{ github.token }}
+      V: ${{ inputs.sherpa_version || '1.13.8' }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - name: Write project files
+        run: |
+          set -euo pipefail
+          mkdir -p "$(dirname 'settings.gradle.kts')"
+          cat > 'settings.gradle.kts' <<'KOKORO_EOF_0'
+          pluginManagement {
+              repositories {
+                  google()
+                  mavenCentral()
+                  gradlePluginPortal()
+              }
+          }
+          dependencyResolutionManagement {
+              repositoriesMode.set(RepositoriesMode.FAIL_ON_PROJECT_REPOS)
+              repositories {
+                  google()
+                  mavenCentral()
+              }
+          }
+          rootProject.name = "Hero12"
+          include(":app")
+          KOKORO_EOF_0
+          mkdir -p "$(dirname 'build.gradle.kts')"
+          cat > 'build.gradle.kts' <<'KOKORO_EOF_1'
+          plugins {
+              id("com.android.application") version "8.7.3" apply false
+              id("org.jetbrains.kotlin.android") version "2.0.21" apply false
+          }
+          KOKORO_EOF_1
+          mkdir -p "$(dirname 'gradle.properties')"
+          cat > 'gradle.properties' <<'KOKORO_EOF_2'
+          org.gradle.jvmargs=-Xmx3g -Dfile.encoding=UTF-8
+          android.useAndroidX=true
+          kotlin.code.style=official
+          KOKORO_EOF_2
+          mkdir -p "$(dirname 'app/build.gradle.kts')"
+          cat > 'app/build.gradle.kts' <<'KOKORO_EOF_3'
+          plugins {
+              id("com.android.application")
+              id("org.jetbrains.kotlin.android")
+          }
+
+          android {
+              namespace = "com.hero12.app"
+              compileSdk = 35
+
+              defaultConfig {
+                  applicationId = "com.hero12.app"
+                  minSdk = 26
+                  targetSdk = 34
+                  versionCode = 1
+                  versionName = "0.1"
+                  ndk { abiFilters += listOf("arm64-v8a") }
+              }
+
+              compileOptions {
+                  sourceCompatibility = JavaVersion.VERSION_17
+                  targetCompatibility = JavaVersion.VERSION_17
+              }
+              kotlinOptions { jvmTarget = "17" }
+
+              packaging { jniLibs { useLegacyPackaging = true } }
+          }
+
+          dependencies {
+              implementation("org.apache.commons:commons-compress:1.27.1")
+          }
+          KOKORO_EOF_3
+          mkdir -p "$(dirname 'app/src/main/AndroidManifest.xml')"
+          cat > 'app/src/main/AndroidManifest.xml' <<'KOKORO_EOF_4'
+          <?xml version="1.0" encoding="utf-8"?>
+          <manifest xmlns:android="http://schemas.android.com/apk/res/android">
+              <uses-permission android:name="android.permission.INTERNET" />
+
+              <application
+                  android:allowBackup="false"
+                  android:label="Hero12"
+                  android:largeHeap="true"
+                  android:theme="@android:style/Theme.Material.Light.NoActionBar">
+                  <activity
+                      android:name=".MainActivity"
+                      android:exported="true"
+                      android:windowSoftInputMode="adjustResize">
+                      <intent-filter>
+                          <action android:name="android.intent.action.MAIN" />
+                          <category android:name="android.intent.category.LAUNCHER" />
+                      </intent-filter>
+                  </activity>
+              </application>
+          </manifest>
+          KOKORO_EOF_4
+          mkdir -p "$(dirname 'app/src/main/java/com/hero12/app/MainActivity.kt')"
+          cat > 'app/src/main/java/com/hero12/app/MainActivity.kt' <<'KOKORO_EOF_5'
+          package com.hero12.app
+
+          import android.app.Activity
+          import android.app.ActivityManager
+          import android.app.ApplicationExitInfo
+          import android.content.Intent
+          import android.graphics.Typeface
+          import android.media.AudioAttributes
+          import android.media.AudioFormat
+          import android.media.AudioTrack
+          import android.os.Build
+          import android.os.Bundle
+          import android.os.Debug
+          import android.os.Handler
+          import android.os.Looper
+          import android.os.SystemClock
+          import android.text.InputType
+          import android.view.View
+          import android.widget.Button
+          import android.widget.CheckBox
+          import android.widget.EditText
+          import android.widget.LinearLayout
+          import android.widget.ScrollView
+          import android.widget.TextView
+          import com.k2fsa.sherpa.onnx.OfflineTts
+          import com.k2fsa.sherpa.onnx.OfflineTtsConfig
+          import com.k2fsa.sherpa.onnx.OfflineTtsKokoroModelConfig
+          import com.k2fsa.sherpa.onnx.OfflineTtsModelConfig
+          import org.apache.commons.compress.archivers.tar.TarArchiveInputStream
+          import org.apache.commons.compress.compressors.bzip2.BZip2CompressorInputStream
+          import java.io.BufferedInputStream
+          import java.io.File
+          import java.io.FileInputStream
+          import java.io.FileOutputStream
+          import java.net.HttpURLConnection
+          import java.net.URL
+          import java.util.Date
+          import java.util.concurrent.Executors
+
+          /**
+           * Minimal diagnostic app for sherpa-onnx Kokoro multi-lang TTS.
+           * Every native step writes a "breadcrumb" to disk first, so after a native crash the next
+           * launch can tell you exactly which step died, plus Android's own exit/tombstone info.
+           */
+          class MainActivity : Activity() {
+
+              private lateinit var scroll: ScrollView
+              private lateinit var logView: TextView
+              private lateinit var urlEdit: EditText
+              private lateinit var textEdit: EditText
+              private lateinit var sidEdit: EditText
+              private lateinit var threadsEdit: EditText
+              private lateinit var minimalCb: CheckBox
+              private lateinit var fstCb: CheckBox
+
+              private val io = Executors.newSingleThreadExecutor()
+              private val ui = Handler(Looper.getMainLooper())
+              private val logBuf = StringBuilder()
+              private lateinit var crumbFile: File
+
+              @Volatile
+              private var tts: OfflineTts? = null
+
+              // ---------------------------------------------------------------- lifecycle
+
+              override fun onCreate(savedInstanceState: Bundle?) {
+                  super.onCreate(savedInstanceState)
+                  crumbFile = File(filesDir, "breadcrumb.txt")
+                  installJavaCrashHandler()
+                  buildUi()
+                  log("Kokoro TTS test  |  Android ${Build.VERSION.RELEASE} (API ${Build.VERSION.SDK_INT})  |  ${Build.MANUFACTURER} ${Build.MODEL}")
+                  log("ABIs: ${Build.SUPPORTED_ABIS.joinToString()}")
+                  reportPreviousRun()
+              }
+
+              override fun onDestroy() {
+                  super.onDestroy()
+                  io.execute {
+                      try {
+                          tts?.release()
+                      } catch (_: Throwable) {
+                      }
+                      tts = null
+                  }
+                  io.shutdown()
+              }
+
+              // ---------------------------------------------------------------- UI
+
+              private fun buildUi() {
+                  val pad = (12 * resources.displayMetrics.density).toInt()
+                  val root = LinearLayout(this).apply {
+                      orientation = LinearLayout.VERTICAL
+                      setPadding(pad, pad * 2, pad, pad)
+                  }
+
+                  urlEdit = EditText(this).apply {
+                      setText(DEFAULT_MODEL_URL)
+                      textSize = 11f
+                      hint = "Model .tar.bz2 URL"
+                      inputType = InputType.TYPE_TEXT_VARIATION_URI
+                  }
+                  textEdit = EditText(this).apply {
+                      setText("Hello. This is a test of offline speech synthesis.")
+                      hint = "Text to speak"
+                  }
+                  sidEdit = EditText(this).apply {
+                      setText("0")
+                      hint = "Speaker id"
+                      inputType = InputType.TYPE_CLASS_NUMBER
+                  }
+                  threadsEdit = EditText(this).apply {
+                      setText("2")
+                      hint = "Threads"
+                      inputType = InputType.TYPE_CLASS_NUMBER
+                  }
+                  minimalCb = CheckBox(this).apply {
+                      text = "Minimal: English lexicon only, no jieba dict"
+                      isChecked = true
+                  }
+                  fstCb = CheckBox(this).apply { text = "Use Chinese rule FSTs (date/number/phone)" }
+
+                  root.addView(label("Model URL"))
+                  root.addView(urlEdit)
+                  root.addView(row(button("1. Download") { doDownload() }, button("2. Validate") { doValidate() }))
+                  root.addView(minimalCb)
+                  root.addView(fstCb)
+                  root.addView(label("Threads / Speaker id"))
+                  root.addView(row(threadsEdit, sidEdit))
+                  root.addView(row(button("3. Init TTS") { doInit() }, button("4. Speak") { doSpeak() }))
+                  root.addView(textEdit)
+                  root.addView(row(button("Logcat") { doLogcat() }, button("Share log") { doShare() }))
+                  root.addView(row(button("Release TTS") { doRelease() }, button("Delete model") { doDelete() }))
+
+                  logView = TextView(this).apply {
+                      typeface = Typeface.MONOSPACE
+                      textSize = 10f
+                      setTextIsSelectable(true)
+                      setPadding(0, pad, 0, 0)
+                  }
+                  root.addView(logView)
+
+                  scroll = ScrollView(this)
+                  scroll.addView(root)
+                  setContentView(scroll)
+              }
+
+              private fun label(s: String) = TextView(this).apply { text = s; textSize = 12f }
+
+              private fun button(label: String, onClick: () -> Unit) = Button(this).apply {
+                  text = label
+                  isAllCaps = false
+                  setOnClickListener { onClick() }
+              }
+
+              private fun row(a: View, b: View): LinearLayout = LinearLayout(this).apply {
+                  orientation = LinearLayout.HORIZONTAL
+                  val lp = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
+                  addView(a, lp)
+                  addView(b, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
+              }
+
+              // ---------------------------------------------------------------- logging / breadcrumbs
+
+              private fun log(msg: String) {
+                  try {
+                      File(filesDir, "session.log").appendText(msg + "\n")
+                  } catch (_: Throwable) {
+                  }
+                  ui.post {
+                      logBuf.append(msg).append('\n')
+                      if (logBuf.length > 120_000) logBuf.delete(0, logBuf.length - 100_000)
+                      logView.text = logBuf.toString()
+                      scroll.post { scroll.fullScroll(View.FOCUS_DOWN) }
+                  }
+              }
+
+              /** Written (and fsync'd) BEFORE each risky native call. Starts with "DONE" once it finished. */
+              private fun crumb(s: String) {
+                  try {
+                      FileOutputStream(crumbFile).use {
+                          it.write((s + "\n").toByteArray())
+                          it.fd.sync()
+                      }
+                  } catch (_: Throwable) {
+                  }
+              }
+
+              private fun installJavaCrashHandler() {
+                  val prev = Thread.getDefaultUncaughtExceptionHandler()
+                  Thread.setDefaultUncaughtExceptionHandler { t, e ->
+                      crumb("JAVA CRASH on ${t.name}: ${e.stackTraceToString().take(3000)}")
+                      prev?.uncaughtException(t, e)
+                  }
+              }
+
+              private fun reportPreviousRun() {
+                  try {
+                      if (crumbFile.exists()) {
+                          val last = crumbFile.readText().trim()
+                          if (last.isNotEmpty() && !last.startsWith("DONE")) {
+                              log("!! Previous run did NOT finish this step:\n$last")
+                          } else if (last.isNotEmpty()) {
+                              log("Last step of previous run: $last")
+                          }
+                      }
+                  } catch (_: Throwable) {
+                  }
+                  if (Build.VERSION.SDK_INT >= 30) {
+                      try {
+                          val am = getSystemService(ACTIVITY_SERVICE) as ActivityManager
+                          val exits = am.getHistoricalProcessExitReasons(packageName, 0, 5)
+                          var dumpedTrace = false
+                          for (e in exits) {
+                              log("exit: ${reasonName(e.reason)} status=${e.status} rss=${e.rss / 1024}MB at ${Date(e.timestamp)} desc=${e.description}")
+                              val wantTrace = e.reason == ApplicationExitInfo.REASON_CRASH_NATIVE ||
+                                  e.reason == ApplicationExitInfo.REASON_ANR
+                              if (wantTrace && !dumpedTrace) {
+                                  dumpedTrace = true
+                                  try {
+                                      e.traceInputStream?.use { s ->
+                                          val bytes = s.readBytes()
+                                          log("--- native crash trace (printable strings from tombstone, ${bytes.size} bytes) ---")
+                                          log(printableStrings(bytes))
+                                          log("--- end trace ---")
+                                      }
+                                  } catch (t: Throwable) {
+                                      log("could not read trace: $t")
+                                  }
+                              }
+                          }
+                      } catch (t: Throwable) {
+                          log("exit info unavailable: $t")
+                      }
+                  }
+              }
+
+              private fun reasonName(r: Int): String = when (r) {
+                  ApplicationExitInfo.REASON_CRASH -> "JAVA_CRASH"
+                  ApplicationExitInfo.REASON_CRASH_NATIVE -> "NATIVE_CRASH"
+                  ApplicationExitInfo.REASON_LOW_MEMORY -> "LOW_MEMORY_KILL"
+                  ApplicationExitInfo.REASON_SIGNALED -> "SIGNALED"
+                  ApplicationExitInfo.REASON_ANR -> "ANR"
+                  ApplicationExitInfo.REASON_EXCESSIVE_RESOURCE_USAGE -> "EXCESSIVE_RESOURCE"
+                  ApplicationExitInfo.REASON_EXIT_SELF -> "EXIT_SELF"
+                  ApplicationExitInfo.REASON_USER_REQUESTED -> "USER_REQUESTED"
+                  ApplicationExitInfo.REASON_USER_STOPPED -> "USER_STOPPED"
+                  ApplicationExitInfo.REASON_INITIALIZATION_FAILURE -> "INIT_FAILURE"
+                  ApplicationExitInfo.REASON_DEPENDENCY_DIED -> "DEPENDENCY_DIED"
+                  ApplicationExitInfo.REASON_PERMISSION_CHANGE -> "PERMISSION_CHANGE"
+                  ApplicationExitInfo.REASON_OTHER -> "OTHER"
+                  else -> "UNKNOWN($r)"
+              }
+
+              /** Tombstones are protobuf on Android 12+. Printable runs still reveal abort messages and frames. */
+              private fun printableStrings(bytes: ByteArray, minLen: Int = 5, cap: Int = 6000): String {
+                  val sb = StringBuilder()
+                  val run = StringBuilder()
+                  fun flush() {
+                      if (run.length >= minLen) sb.append(run).append('\n')
+                      run.setLength(0)
+                  }
+                  for (b in bytes) {
+                      val c = b.toInt() and 0xff
+                      if (c in 0x20..0x7e) run.append(c.toChar()) else flush()
+                      if (sb.length > cap) break
+                  }
+                  flush()
+                  return sb.toString().take(cap)
+              }
+
+              private fun memInfo(): String {
+                  val am = getSystemService(ACTIVITY_SERVICE) as ActivityManager
+                  val mi = ActivityManager.MemoryInfo()
+                  am.getMemoryInfo(mi)
+                  return "mem: native heap ${Debug.getNativeHeapAllocatedSize() / 1048576}MB, " +
+                      "device avail ${mi.availMem / 1048576}MB / total ${mi.totalMem / 1048576}MB, lowMemory=${mi.lowMemory}"
+              }
+
+              // ---------------------------------------------------------------- model files
+
+              private class Pkg(
+                  val dir: File,
+                  val model: File?,
+                  val voices: File,
+                  val tokens: File,
+                  val espeak: File,
+                  val dict: File,
+                  val lexEn: File,
+                  val lexZh: File,
+                  val fsts: List<File>,
+              )
+
+              private fun resolve(): Pkg? {
+                  val root = File(filesDir, "models")
+                  if (!root.exists()) return null
+                  val tokens = root.walkTopDown().maxDepth(3).firstOrNull { it.isFile && it.name == "tokens.txt" } ?: return null
+                  val d = tokens.parentFile ?: return null
+                  val onnx = d.listFiles { f -> f.isFile && f.name.endsWith(".onnx") }
+                      ?.sortedBy { !it.name.contains("int8") }
+                      ?.firstOrNull()
+                  return Pkg(
+                      dir = d,
+                      model = onnx,
+                      voices = File(d, "voices.bin"),
+                      tokens = tokens,
+                      espeak = File(d, "espeak-ng-data"),
+                      dict = File(d, "dict"),
+                      lexEn = File(d, "lexicon-us-en.txt"),
+                      lexZh = File(d, "lexicon-zh.txt"),
+                      fsts = listOf("phone-zh.fst", "date-zh.fst", "number-zh.fst").map { File(d, it) },
+                  )
+              }
+
+              private fun doValidate() {
+                  io.execute {
+                      val p = resolve()
+                      if (p == null) {
+                          log("No model found under ${File(filesDir, "models")}. Run Download first.")
+                          return@execute
+                      }
+                      log("model dir: ${p.dir}")
+                      log("contents: ${p.dir.list()?.sorted()?.joinToString()}")
+                      fun chk(name: String, f: File?) {
+                          if (f == null) log("  MISSING $name")
+                          else if (f.isDirectory) log("  ok  $name (dir, ${f.walkTopDown().count { it.isFile }} files)")
+                          else log("  ${if (f.exists() && f.length() > 0) "ok " else "BAD"} $name ${f.length()} bytes")
+                      }
+                      chk("model(.onnx)", p.model)
+                      chk("voices.bin", p.voices)
+                      chk("tokens.txt", p.tokens)
+                      chk("espeak-ng-data", p.espeak)
+                      for (n in listOf("phontab", "phondata", "phonindex", "intonations", "en_dict")) {
+                          chk("espeak-ng-data/$n", File(p.espeak, n))
+                      }
+                      chk("lexicon-us-en.txt", p.lexEn)
+                      chk("lexicon-zh.txt", p.lexZh)
+                      chk("dict (jieba)", p.dict)
+                      p.fsts.forEach { chk(it.name, it) }
+                      log("free space: ${filesDir.usableSpace / 1048576}MB; ${memInfo()}")
+                  }
+              }
+
+              private fun doDelete() {
+                  io.execute {
+                      tts?.release()
+                      tts = null
+                      File(filesDir, "models").deleteRecursively()
+                      log("model deleted")
+                  }
+              }
+
+              // ---------------------------------------------------------------- download
+
+              private fun doDownload() {
+                  val url = urlEdit.text.toString().trim()
+                  io.execute {
+                      try {
+                          if (filesDir.usableSpace < 450L * 1024 * 1024) {
+                              log("Need ~450MB free, have ${filesDir.usableSpace / 1048576}MB")
+                              return@execute
+                          }
+                          val root = File(filesDir, "models")
+                          root.mkdirs()
+                          val tmp = File(cacheDir, "model.tar.bz2")
+                          crumb("BEGIN download $url")
+                          log("downloading $url")
+                          val conn = URL(url).openConnection() as HttpURLConnection
+                          conn.connectTimeout = 20_000
+                          conn.readTimeout = 30_000
+                          conn.instanceFollowRedirects = true
+                          conn.setRequestProperty("User-Agent", "kokoro-test")
+                          val code = conn.responseCode
+                          if (code != 200) {
+                              log("HTTP $code - download failed")
+                              return@execute
+                          }
+                          val total = conn.contentLengthLong
+                          var done = 0L
+                          var next = 10L * 1048576
+                          conn.inputStream.use { ins ->
+                              FileOutputStream(tmp).use { out ->
+                                  val buf = ByteArray(64 * 1024)
+                                  while (true) {
+                                      val n = ins.read(buf)
+                                      if (n < 0) break
+                                      out.write(buf, 0, n)
+                                      done += n
+                                      if (done >= next) {
+                                          log("  ${done / 1048576} / ${total / 1048576} MB")
+                                          next += 10L * 1048576
+                                      }
+                                  }
+                              }
+                          }
+                          log("download complete: ${tmp.length()} bytes (server said $total). Extracting...")
+                          crumb("BEGIN extract")
+                          extract(tmp, root)
+                          tmp.delete()
+                          crumb("DONE download+extract")
+                          log("Done. Press Validate.")
+                      } catch (t: Throwable) {
+                          log("download failed: $t")
+                      }
+                  }
+              }
+
+              private fun extract(tar: File, dest: File) {
+                  val destCanon = dest.canonicalPath + File.separator
+                  var count = 0
+                  TarArchiveInputStream(
+                      BZip2CompressorInputStream(BufferedInputStream(FileInputStream(tar), 1 shl 16))
+                  ).use { tin ->
+                      while (true) {
+                          val e = tin.nextTarEntry ?: break
+                          val out = File(dest, e.name)
+                          if (!out.canonicalPath.startsWith(destCanon)) {
+                              log("skipping unsafe entry ${e.name}")
+                              continue
+                          }
+                          if (e.isDirectory) {
+                              out.mkdirs()
+                              continue
+                          }
+                          if (!e.isFile) continue
+                          out.parentFile?.mkdirs()
+                          FileOutputStream(out).use { o -> tin.copyTo(o) }
+                          count++
+                      }
+                  }
+                  log("extracted $count files")
+              }
+
+              // ---------------------------------------------------------------- TTS
+
+              private fun doInit() {
+                  val minimal = minimalCb.isChecked
+                  val useFst = fstCb.isChecked
+                  val threads = threadsEdit.text.toString().toIntOrNull()?.coerceIn(1, 8) ?: 2
+                  io.execute {
+                      try {
+                          val p = resolve()
+                          val model = p?.model
+                          if (p == null || model == null) {
+                              log("Model not found. Download first.")
+                              return@execute
+                          }
+                          tts?.release()
+                          tts = null
+
+                          val lexicon = if (minimal) p.lexEn.absolutePath
+                          else listOf(p.lexEn, p.lexZh).filter { it.exists() }.joinToString(",") { it.absolutePath }
+                          val dictDir = if (minimal || !p.dict.exists()) "" else p.dict.absolutePath
+                          val fsts = if (useFst) p.fsts.filter { it.exists() }.joinToString(",") { it.absolutePath } else ""
+
+                          val kokoro = OfflineTtsKokoroModelConfig().apply {
+                              this.model = model.absolutePath
+                              this.voices = p.voices.absolutePath
+                              this.tokens = p.tokens.absolutePath
+                              this.dataDir = p.espeak.absolutePath
+                              this.lexicon = lexicon
+                              this.dictDir = dictDir
+                          }
+                          val cfg = OfflineTtsConfig(
+                              model = OfflineTtsModelConfig(
+                                  kokoro = kokoro,
+                                  numThreads = threads,
+                                  debug = true,
+                                  provider = "cpu",
+                              ),
+                              ruleFsts = fsts,
+                              maxNumSentences = 1,
+                          )
+                          val desc = "model=${model.name} threads=$threads lexicon=$lexicon dictDir='$dictDir' ruleFsts='$fsts' dataDir=${p.espeak}"
+                          log("init config: $desc")
+                          log(memInfo())
+                          crumb("BEGIN init: $desc")
+                          val t0 = SystemClock.elapsedRealtime()
+                          val engine = OfflineTts(null, cfg)
+                          crumb("DONE init")
+                          tts = engine
+                          log("init OK in ${SystemClock.elapsedRealtime() - t0} ms; sampleRate=${engine.sampleRate()} speakers=${engine.numSpeakers()}")
+                          log(memInfo())
+                      } catch (t: Throwable) {
+                          log("init failed (Java exception): $t")
+                          crumb("init failed: $t")
+                      }
+                  }
+              }
+
+              private fun doSpeak() {
+                  val text = textEdit.text.toString()
+                  val sid = sidEdit.text.toString().toIntOrNull() ?: 0
+                  io.execute {
+                      try {
+                          val engine = tts
+                          if (engine == null) {
+                              log("Init TTS first.")
+                              return@execute
+                          }
+                          val n = engine.numSpeakers()
+                          if (sid < 0 || sid >= n) {
+                              log("speaker id $sid is out of range 0..${n - 1}; refusing to call native code")
+                              return@execute
+                          }
+                          if (text.isBlank()) {
+                              log("empty text")
+                              return@execute
+                          }
+                          log(memInfo())
+                          crumb("BEGIN generate sid=$sid text=${text.take(300)}")
+                          val t0 = SystemClock.elapsedRealtime()
+                          val audio = engine.generate(text, sid, 1.0f)
+                          crumb("DONE generate")
+                          val ms = SystemClock.elapsedRealtime() - t0
+                          val secs = audio.samples.size.toFloat() / audio.sampleRate
+                          log("generated ${audio.samples.size} samples (${"%.2f".format(secs)} s audio) in $ms ms")
+                          log(memInfo())
+                          play(audio.samples, audio.sampleRate)
+                          log("playback finished")
+                      } catch (t: Throwable) {
+                          log("speak failed (Java exception): $t")
+                          crumb("speak failed: $t")
+                      }
+                  }
+              }
+
+              private fun doRelease() {
+                  io.execute {
+                      try {
+                          crumb("BEGIN release")
+                          tts?.release()
+                          tts = null
+                          crumb("DONE release")
+                          log("released")
+                      } catch (t: Throwable) {
+                          log("release failed: $t")
+                      }
+                  }
+              }
+
+              private fun play(samples: FloatArray, sampleRate: Int) {
+                  val minBuf = AudioTrack.getMinBufferSize(
+                      sampleRate, AudioFormat.CHANNEL_OUT_MONO, AudioFormat.ENCODING_PCM_FLOAT
+                  )
+                  val track = AudioTrack.Builder()
+                      .setAudioAttributes(
+                          AudioAttributes.Builder()
+                              .setUsage(AudioAttributes.USAGE_MEDIA)
+                              .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH)
+                              .build()
+                      )
+                      .setAudioFormat(
+                          AudioFormat.Builder()
+                              .setEncoding(AudioFormat.ENCODING_PCM_FLOAT)
+                              .setSampleRate(sampleRate)
+                              .setChannelMask(AudioFormat.CHANNEL_OUT_MONO)
+                              .build()
+                      )
+                      .setBufferSizeInBytes(maxOf(minBuf, 16384))
+                      .setTransferMode(AudioTrack.MODE_STREAM)
+                      .build()
+                  track.play()
+                  var off = 0
+                  while (off < samples.size) {
+                      val n = track.write(samples, off, minOf(4096, samples.size - off), AudioTrack.WRITE_BLOCKING)
+                      if (n <= 0) break
+                      off += n
+                  }
+                  track.stop()
+                  Thread.sleep(300)
+                  track.release()
+              }
+
+              // ---------------------------------------------------------------- diagnostics
+
+              private fun doLogcat() {
+                  io.execute {
+                      for (args in listOf(
+                          listOf("logcat", "-b", "crash", "-d", "-v", "threadtime", "-t", "80"),
+                          listOf("logcat", "-b", "main", "-d", "-v", "threadtime", "-t", "600"),
+                      )) {
+                          try {
+                              val proc = ProcessBuilder(args).redirectErrorStream(true).start()
+                              val lines = proc.inputStream.bufferedReader().readLines()
+                              proc.waitFor()
+                              val keep = if (args.contains("crash")) lines else lines.filter {
+                                  Regex("sherpa|onnx|ort|espeak|DEBUG|libc|Fatal|AndroidRuntime|lmkd|tombstone|kokoro", RegexOption.IGNORE_CASE)
+                                      .containsMatchIn(it)
+                              }.takeLast(120)
+                              log("=== ${args.joinToString(" ")} (${keep.size} lines) ===")
+                              keep.forEach { log(it) }
+                          } catch (t: Throwable) {
+                              log("logcat failed: $t")
+                          }
+                      }
+                  }
+              }
+
+              private fun doShare() {
+                  val text = logBuf.toString().takeLast(60_000)
+                  startActivity(
+                      Intent.createChooser(
+                          Intent(Intent.ACTION_SEND).apply {
+                              type = "text/plain"
+                              putExtra(Intent.EXTRA_TEXT, text)
+                          },
+                          "Share log"
+                      )
+                  )
+              }
+
+              companion object {
+                  const val DEFAULT_MODEL_URL =
+                      "https://github.com/k2-fsa/sherpa-onnx/releases/download/tts-models/kokoro-int8-multi-lang-v1_0.tar.bz2"
+              }
+          }
+          KOKORO_EOF_5
+          mkdir -p "$(dirname 'README.md')"
+          cat > 'README.md' <<'KOKORO_EOF_6'
+          # Kokoro TTS test app (sherpa-onnx, Android arm64)
+
+          Diagnostic app: download the model, validate files, init TTS, speak, and capture crash
+          info (breadcrumbs + Android exit reason + native tombstone strings + logcat).
+
+          Cloud build: push this repo to GitHub. .github/workflows/build.yml builds the APK and
+          publishes it to a release named `latest-apk`. The workflow downloads the sherpa-onnx
+          native libs AND the Kotlin API from the same tag, so versions always match
+          (change it via Actions -> Run workflow -> sherpa_version).
+          KOKORO_EOF_6
+
+      - name: Fetch sherpa-onnx native libs and Kotlin API (same version)
+        run: |
+          set -euo pipefail
+          curl -fL --retry 3 -o android.tar.bz2 "https://github.com/k2-fsa/sherpa-onnx/releases/download/v${V}/sherpa-onnx-v${V}-android.tar.bz2"
+          mkdir -p tmp
+          tar xjf android.tar.bz2 -C tmp
+          mkdir -p app/src/main/jniLibs/arm64-v8a
+          find tmp -path '*arm64-v8a*' -name '*.so' -exec cp -v {} app/src/main/jniLibs/arm64-v8a/ \;
+          test -f app/src/main/jniLibs/arm64-v8a/libsherpa-onnx-jni.so
+          test -f app/src/main/jniLibs/arm64-v8a/libonnxruntime.so
+          mkdir -p app/src/main/java/com/k2fsa/sherpa/onnx
+          curl -fsSL -H "Authorization: Bearer $GH_TOKEN" "https://api.github.com/repos/k2-fsa/sherpa-onnx/contents/sherpa-onnx/kotlin-api?ref=v${V}" -o list.json
+          jq -r '.[] | select(.name|endswith(".kt")) | .download_url' list.json | while read -r u; do
+            curl -fsSL -o "app/src/main/java/com/k2fsa/sherpa/onnx/$(basename "$u")" "$u"
+          done
+          test -f app/src/main/java/com/k2fsa/sherpa/onnx/Tts.kt
+          ls -lh app/src/main/jniLibs/arm64-v8a app/src/main/java/com/k2fsa/sherpa/onnx
+
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: "8.9"
+
+      - name: Build debug APK
+        run: gradle assembleDebug --no-daemon --stacktrace
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: kokoro-tts-test-apk
+          path: app/build/outputs/apk/debug/app-debug.apk
+
+      - name: Publish APK to release latest-apk
+        run: |
+          gh release delete latest-apk --cleanup-tag --yes || true
+          gh release create latest-apk app/build/outputs/apk/debug/app-debug.apk \
+            --title "Latest debug APK" \
+            --notes "Build $GITHUB_RUN_NUMBER, sherpa-onnx v$V" \
+            --target "$GITHUB_SHA"
